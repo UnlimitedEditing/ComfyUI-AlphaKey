@@ -166,3 +166,7 @@ class AlphaKeyCleanup:
 
 NODE_CLASS_MAPPINGS = {"AlphaKeyCleanup": AlphaKeyCleanup, "AlphaKeyScreenMatte": AlphaKeyScreenMatte, "AlphaKeyLoadVideo": AlphaKeyLoadVideo}
 NODE_DISPLAY_NAME_MAPPINGS = {"AlphaKeyCleanup": "Alpha Key Cleanup (hard edges)", "AlphaKeyScreenMatte": "Alpha Key (flat background)", "AlphaKeyLoadVideo": "Alpha Key Load Video (native size)"}
+
+from .title_nodes import NODE_CLASS_MAPPINGS as _TITLE_NODES, NODE_DISPLAY_NAME_MAPPINGS as _TITLE_NAMES
+NODE_CLASS_MAPPINGS.update(_TITLE_NODES)
+NODE_DISPLAY_NAME_MAPPINGS.update(_TITLE_NAMES)

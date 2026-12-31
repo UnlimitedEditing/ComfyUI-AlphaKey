@@ -13,12 +13,30 @@ import torch
 import torch.nn.functional as F
 
 PLATES = {1: ("green", (0.0, 1.0, 0.0)), 2: ("blue", (0.0, 0.0, 1.0)), 3: ("magenta", (1.0, 0.0, 1.0)), 4: ("black", (0.0, 0.0, 0.0))}
+HEX = {1: "#00FF00", 2: "#0000FF", 3: "#FF00FF", 4: "#000000"}
 _words = lambda s: re.compile(r"\b(" + s + r")\b", re.I)
 GLOW = _words(r"neon|glow\w*|fire|fiery|flames?|flaming|sparks?|lightning|electric\w*|holograms?|holographic|lasers?|plasma|embers?|light streaks?")
 SOLID = _words(r"bars?|box|panel|banner|ribbon|badge|black|dark|shadows?|metal\w*|chrome|gold\w*|stone|wood\w*|paper|plastic")
-GREENISH = _words(r"green\w*|lime|emerald|mint|olive|teal|turquoise|grass|leaf|leaves|forest|jungle")
+GREENISH = _words(r"green\w*|lime|emerald|mint|olive|grass|leaf|leaves|forest|jungle")
 BLUISH = _words(r"blue\w*|navy|cyan|azure|teal|turquoise|indigo|violet|purple|ocean|water|ice|icy")
 LOWER = _words(r"lower[- ]?thirds?|name ?(tag|strap|bar)|chyron|strapline")
+
+# What the title is FOR (a show, a channel, a client) is not something to draw: H3 films it behind the title.
+PURPOSE = re.compile(r"\s*\b(?:for(?!\s+(?:\d|an? (?:few|moment|second|beat)|one|two|three|the (?:whole|rest|first|last)))|(?<=documentary )about|(?<=show )about|(?<=channel )about|(?<=video )about|(?<=podcast )about|to introduce)\s+(?:(?:an?|the|my|our|your|his|her|their|this|some)\s+)?[^,.;:!?\n]*", re.I)
+PROGRAMME = _words(r"(?:you ?tube|tik ?tok|instagram|twitch|facebook|netflix|tv|television|news|broadcast|documentar(?:y|ies)|interviews?|podcasts?|"
+                   r"vlogs?|movies?|films?|trailers?|cinematic|shows?|episodes?|channels?|videos?)")
+
+
+def visual_only(text):
+    """Drop purpose and programme words outside the quotes; the words to display are never touched."""
+    out = []
+    for part in re.split(r'(["\u201c][^"\u201d]*["\u201d])', text):
+        if part[:1] not in '"\u201c':
+            part = PROGRAMME.sub("", PURPOSE.sub("", part))
+            part = re.sub(r"[ \t]{2,}", " ", part)
+            part = re.sub(r"\s+([,.;:!?])", r"\1", part)
+        out.append(part)
+    return re.sub(r"\s+([,.;:])", r"\1", "".join(out)).strip(" ,.;:") or text
 
 
 def pick_plate(text, logo=None):
@@ -131,37 +149,46 @@ class AlphaKeyTitlePlan:
         width = width or round(height * 16 / 9)
         height = height or round(width * 9 / 16)
         width, height = width // 2 * 2, height // 2 * 2
-        s = (megapixels * 1e6 / (width * height)) ** 0.5
-        gw, gh = (max(256, min(2048, round(v * s / 32) * 32)) for v in (width, height))
-
         name = next((n.strip() for n in (logo, logo_alt) if n and n.strip()), "")
         art = self.load_logo(name) if name else None
         if kind == 0:
             kind = 3 if art else 1 if LOWER.search(prompt) else 2
+        # With empty space above a name bar H3 fills it with a presenter or extra text, so a lower third is rendered on a wide,
+        # short canvas that it fills, and the finish node places it: (width fraction, x, centre y).
+        raw = "integrated_multimodal_description" in prompt
+        place = None if kind != 1 or raw or art else (0.62, 0.0, 0.84) if width >= height else (0.98, 0.0, 0.74)
+        aspect = 4.0 if place else width / height
+        megapixels = min(megapixels, 0.6) if place else megapixels
+        gw, gh = (max(256, min(2048, round(v / 32) * 32)) for v in ((megapixels * 1e6 * aspect) ** 0.5, (megapixels * 1e6 / aspect) ** 0.5))
         plate = backdrop or pick_plate(prompt, art)
         colour, rgb = PLATES[plate]
         first = torch.tensor(rgb).view(1, 1, 1, 3).repeat(1, gh, gw, 1)
         last = self.place_logo(first, art, logo_size) if art else None
-        text = prompt.strip() if "integrated_multimodal_description" in prompt else self.write(prompt.strip(), kind, plate, colour, art is not None)
+        text = prompt.strip() if raw else self.write(prompt.strip(), kind, plate, colour, art is not None)
         print(f"[AlphaKeyTitle] kind={kind} backdrop={colour} render={gw}x{gh} deliver={width}x{height} logo={bool(art)}")
-        return (text, first, last, gw, gh, {"plate": plate, "width": width, "height": height})
+        return (text, first, last, gw, gh, {"plate": plate, "width": width, "height": height, "place": place})
 
     @staticmethod
     def write(prompt, kind, plate, colour, has_logo):
-        screen = "a perfectly pure black screen" if plate == 4 else f"an empty, perfectly flat, uniform chroma {colour} screen"
-        lead = {1: "Motion graphics, broadcast lower third.", 2: "Motion graphics, title sting.",
-                3: "Motion graphics, logo reveal.", 4: "Motion graphics."}[kind]
-        where = {1: "The whole graphic sits in the lower left of the frame, clear of the bottom edge, and the rest of the frame stays empty.",
-                 2: "The title is centred, fully inside the frame with clear space all around it.",
+        screen = "a perfectly pure black background" if plate == 4 else f"a perfectly flat, uniform, pure chroma {colour} screen background ({HEX[plate]})"
+        lead = {1: "2D motion graphics, one wide graphic name bar", 2: "Motion graphics, a title", 3: "Motion graphics, a logo reveal", 4: "Motion graphics"}[kind]
+        where = {1: "It is centred and fills most of the wide frame, with a small margin all around it.",
+                 2: "It is centred, fully inside the frame with clear space all around it.",
                  3: "The logo is centred, fully inside the frame with clear space all around it.", 4: ""}[kind]
         end = "The clip ends exactly as <Picture 2>, with the finished logo unchanged. " if has_logo else ""
         edges = "" if plate == 4 else "Crisp clean edges, no shadow on the background. "
-        body = prompt if prompt[-1:] in ".!?" else prompt + "."
-        return (f"integrated_multimodal_description: [Shot 1] {lead} The scene opens exactly as <Picture 1>: {screen}, which stays exactly "
-                f"the same flat {colour} for the whole clip. {body} {where} {end}The graphic finishes animating in the first half of the clip, then "
-                f"holds perfectly still. {edges}No other objects, no other text, no floor, no scenery. The camera is completely locked and does "
-                "not move.\n\noverall_soundscape: Short, clean motion graphics sound effects that match each movement, then silence. No voice.\n\n"
-                "non_diegetic_music: N/A")
+        opens = f"The scene opens exactly as <Picture 1>, empty {colour}."
+        words = re.findall(r'["\u201c]([^"\u201d]+)["\u201d]', prompt)
+        only = "The only text on screen is " + " and ".join(f'"{w}"' for w in dict.fromkeys(words)) + ". " if words else ""
+        body = visual_only(prompt)+ "."
+        if kind == 1:
+            body = LOWER.sub("wide name bar", re.sub(r"\b(?:in|at|to|into) the (?:lower|bottom)[- ]?(?:left|right)?(?: (?:corner|third))?(?: of the (?:frame|screen))?", "", body))
+        body = body[:1].upper() + body[1:]
+        return (f"integrated_multimodal_description: [Shot 1] {lead} on {screen} that fills the whole frame. "
+                f"{opens} {body} {where} {end}The graphic finishes animating in the first half of the clip, then holds "
+                f"perfectly still. {only}{edges}The background stays the same flat {colour} from the first frame to the last. The camera is "
+                "completely locked and does not move.\n\noverall_soundscape: Short, clean motion graphics sound effects that match each "
+                "movement, then silence. No voice.\n\nnon_diegetic_music: N/A")
 
     @staticmethod
     def load_logo(name):
@@ -224,6 +251,7 @@ class AlphaKeyTitleFinish:
         n, h, w = images.shape[:3]
         edge = images[:, ::8, ::8, :3]
         rim = torch.cat((edge[:, 0], edge[:, -1], edge[:, :, 0], edge[:, :, -1]), 1)
+        place = plan.get("place")
         s = max(W / w, H / h)  # cover: a sliver of the sides is cropped so nothing is cut short of the frame edge
         sw, sh = max(W, round(w * s)), max(H, round(h * s))
         x0, y0 = (sw - W) // 2, (sh - H) // 2
@@ -235,6 +263,11 @@ class AlphaKeyTitleFinish:
         rgba = torch.empty((total, H, W, 4))
         preview = torch.empty((total, ph, pw, 3))
         smooth_key = rim.reshape(-1, 3).median(0).values.to(device)
+        lost = (rim.median(1).values - torch.tensor(PLATES[plate][1])).norm(dim=1) > 0.6
+        if lost.float().mean() > 0.1:
+            raise RuntimeError("AlphaKeyTitleFinish: the model drew a scene behind the title instead of the flat backdrop, so there is "
+                               "nothing to cut out. Try another /seed, and describe only the graphic: leave out words such as news, "
+                               "documentary, interview, podcast or film.")
         for i in range(n):
             x = images[i:i + 1, ..., :3].to(device).float().movedim(-1, 1)
             if plate == 4:
@@ -248,10 +281,20 @@ class AlphaKeyTitleFinish:
             mean = (rgb * a).sum((2, 3), keepdim=True) / a.sum((2, 3), keepdim=True).clamp_min(1e-3)
             fill = _box(_box(torch.where(found, near, mean.expand_as(rgb)), 12), 12)
             rgb = torch.lerp(fill, rgb, (a / (0.35 if plate == 4 else 0.1)).clamp(0, 1))
-            pm = torch.cat((rgb * a, a), 1)
-            pm = F.interpolate(pm, (sh, sw), mode="bicubic", antialias=True, align_corners=False)[..., y0:y0 + H, x0:x0 + W].clamp(0, 1)
+            if place:
+                bw = round(W * place[0])
+                bh = round(bw * h / w)
+                left, top = round(W * place[1]), round(H * place[2] - bh / 2)
+                pm = F.interpolate(torch.cat((rgb * a, a), 1), (bh, bw), mode="bicubic", antialias=True, align_corners=False).clamp(0, 1)
+                full = F.interpolate(rgb, (bh, bw), mode="bilinear", antialias=True, align_corners=False)
+                pad = (left, W - left - bw, top, H - top - bh)  # negative values crop
+                pm, wide = F.pad(pm, pad), F.pad(full, pad)
+                inside = F.pad(torch.ones_like(full[:, :1]), pad)
+                wide = torch.where(inside > 0, wide, fill.mean((2, 3), keepdim=True))
+            else:
+                pm = F.interpolate(torch.cat((rgb * a, a), 1), (sh, sw), mode="bicubic", antialias=True, align_corners=False)[..., y0:y0 + H, x0:x0 + W].clamp(0, 1)
+                wide = F.interpolate(rgb, (sh, sw), mode="bilinear", align_corners=False)[..., y0:y0 + H, x0:x0 + W]
             a2 = pm[:, 3:]
-            wide = F.interpolate(rgb, (sh, sw), mode="bilinear", align_corners=False)[..., y0:y0 + H, x0:x0 + W]
             rgb2 = torch.where(a2 > 0.02, (pm[:, :3] / a2.clamp_min(1e-3)), wide).clamp(0, 1)
             rgba[i] = torch.cat((rgb2, a2), 1)[0].movedim(0, -1).cpu()
             small = F.interpolate(pm, (ph, pw), mode="bilinear", antialias=True, align_corners=False)

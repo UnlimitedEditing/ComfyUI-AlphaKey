@@ -149,6 +149,10 @@ class AlphaKeyTitlePlan:
         width = width or round(height * 16 / 9)
         height = height or round(width * 9 / 16)
         width, height = width // 2 * 2, height // 2 * 2
+        # Graydient floors sizes to a multiple of 64 before the node sees them; give back the timeline size that was asked for
+        for tw, th in ((1920, 1080), (1080, 1920), (1280, 720), (720, 1280), (1080, 1080), (1080, 1350), (3840, 2160), (2160, 3840)):
+            if (width, height) == (tw // 64 * 64, th // 64 * 64):
+                width, height = tw, th
         name = next((n.strip() for n in (logo, logo_alt) if n and n.strip()), "")
         art = self.load_logo(name) if name else None
         if kind == 0:

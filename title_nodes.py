@@ -310,5 +310,70 @@ class AlphaKeyTitleFinish:
         return (rgba, preview, audio)
 
 
-NODE_CLASS_MAPPINGS = {"AlphaKeyTitlePlan": AlphaKeyTitlePlan, "AlphaKeyTitleFinish": AlphaKeyTitleFinish}
-NODE_DISPLAY_NAME_MAPPINGS = {"AlphaKeyTitlePlan": "Alpha Key Title Plan (prompt + plates)", "AlphaKeyTitleFinish": "Alpha Key Title Finish (RGBA + preview)"}
+def write_prores(path, rgba, fps, audio=None):
+    """Straight-alpha ProRes 4444 in a QuickTime container, whatever the file is called."""
+    import av
+    from fractions import Fraction
+    n, h, w = rgba.shape[:3]
+    with av.open(path, "w", format="mov") as out:
+        v = out.add_stream("prores_ks", rate=Fraction(fps).limit_denominator(1001))
+        v.width, v.height, v.pix_fmt = w, h, "yuva444p10le"
+        v.options = {"profile": "4", "vendor": "apl0", "alpha_bits": "8", "qscale": "9"}
+        v.codec_context.thread_count = 0
+        cc = v.codec_context
+        cc.color_primaries, cc.color_trc, cc.colorspace, cc.color_range = 1, 1, 1, 1  # BT.709, limited range
+        a = None
+        if audio is not None:
+            wav = audio["waveform"][0].detach().cpu().float()[:2]
+            wav = wav.expand(2, -1) if wav.shape[0] == 1 else wav
+            rate = int(audio["sample_rate"])
+            wav = wav[:, :round(n / float(fps) * rate)].clamp(-1, 1)
+            a = out.add_stream("pcm_s16le", rate=rate)
+            a.layout = "stereo"
+        for i in range(n):
+            px = (rgba[i].clamp(0, 1) * 65535).round().cpu().numpy().astype(np.uint16)
+            frame = av.VideoFrame.from_ndarray(px, format="rgba64le")
+            frame = frame.reformat(format="yuva444p10le", dst_colorspace=1, dst_color_range=1)
+            frame.pts = i
+            out.mux(v.encode(frame))
+        out.mux(v.encode(None))
+        if a is not None:
+            pcm = (wav.T.contiguous().numpy() * 32767).round().astype(np.int16)
+            for k in range(0, len(pcm), 4096):
+                f = av.AudioFrame.from_ndarray(pcm[k:k + 4096].reshape(1, -1), format="s16", layout="stereo")
+                f.sample_rate, f.pts = rate, k
+                f.time_base = Fraction(1, rate)
+                out.mux(a.encode(f))
+            out.mux(a.encode(None))
+
+
+class AlphaKeySaveTitle:
+    """Graydient's collector skips .mov files, so the ProRes movie is saved under an .mp4 name; the content is QuickTime."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {"required": {
+            "rgba": ("IMAGE",), "fps": ("FLOAT", {"default": 24.0, "min": 1.0, "max": 120.0, "step": 0.001}),
+            "filename_prefix": ("STRING", {"default": "titles/title_alpha"}), "extension": (["mp4", "mov"],),
+        }, "optional": {"audio": ("AUDIO",)}}
+
+    RETURN_TYPES = ()
+    FUNCTION = "save"
+    CATEGORY = "AlphaKey"
+    OUTPUT_NODE = True
+
+    def save(self, rgba, fps, filename_prefix, extension, audio=None):
+        import os
+        import time
+        import folder_paths
+        folder, name, count, sub, _ = folder_paths.get_save_image_path(filename_prefix, folder_paths.get_output_directory(), rgba.shape[2], rgba.shape[1])
+        file = f"{name}_{count:05}_.{extension}"
+        path = os.path.join(folder, file)
+        t = time.time()
+        write_prores(path, rgba, fps, audio)
+        print(f"[AlphaKeyTitle] saved {file}: ProRes 4444 + alpha, {os.path.getsize(path) / 1e6:.1f} MB in {time.time() - t:.1f} s")
+        return {"ui": {"images": [{"filename": file, "subfolder": sub, "type": "output"}], "animated": (True,)}}
+
+
+NODE_CLASS_MAPPINGS = {"AlphaKeySaveTitle": AlphaKeySaveTitle, "AlphaKeyTitlePlan": AlphaKeyTitlePlan, "AlphaKeyTitleFinish": AlphaKeyTitleFinish}
+NODE_DISPLAY_NAME_MAPPINGS = {"AlphaKeySaveTitle": "Alpha Key Save Title (ProRes 4444)", "AlphaKeyTitlePlan": "Alpha Key Title Plan (prompt + plates)", "AlphaKeyTitleFinish": "Alpha Key Title Finish (RGBA + preview)"}
